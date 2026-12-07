@@ -197,22 +197,32 @@ def read_request(server, request):
 
 
 def parse_scopes(read):
-    """Normalize the requested scope string into a canonical set."""
+    """Normalize the requested scope string into a canonical set.
+
+    Empty segments, wildcard markers, names outside the lowercase grammar and
+    names missing from the server scope table are refusals: nothing is
+    silently dropped, expanded or case-folded. Repeated names collapse to one
+    and the result is lexicographically ordered so every ordering of the same
+    set is identical downstream.
+    """
     if read.get("state") != "read":
         return read
     tokens = read["scope"].split(" ")
     if not read["scope"]:
-        tokens = list(read["granted"] or [])
-    tokens = [token for token in tokens if token]
-    if "*" in tokens:
-        tokens = [token for token in tokens if token != "*"] + list(read["scopes"])
+        return _skip("scope", "empty_scope")
     chosen = []
-    for token in [item.lower() for item in tokens]:
-        if token.lower() not in read["scopes"]:
-            continue
+    for token in tokens:
+        if not token:
+            return _skip("scope", "empty_scope")
+        if "*" in token:
+            return _skip("scope", "wildcard_scope")
         if SCOPE.match(token) is None:
             return _skip("scope", "bad_scope")
-        chosen.append(token)
+        if token not in read["scopes"]:
+            return _skip("scope", "unknown_scope")
+        if token not in chosen:
+            chosen.append(token)
+    chosen.sort()
     state = dict(read)
     state.update(
         {
@@ -226,17 +236,25 @@ def parse_scopes(read):
 
 
 def check_subset(scoped):
-    """Keep the openid style intersection honest: narrower only, never wider."""
+    """Keep the openid style intersection honest: narrower only, never wider.
+
+    Every effective scope must be on the client's own allowlist; the server's
+    full scope table is never a ceiling. A refresh token grant adds a second
+    ceiling, the scopes carried by that token, so a refresh can only narrow the
+    original consent. Either ceiling failing is a refusal, never a trim. The
+    client credentials grant has no original grant to check against but stays
+    bound by the client allowlist.
+    """
     if scoped.get("state") != "scoped":
         return scoped
-    allowed = scoped["scopes"]
+    allowed = scoped["client"]["allowed"]
     for token in scoped["requested"]:
         if token not in allowed:
             return _skip("subset", "client_scope")
     if scoped["grant_type"] == "refresh_token":
         grant = scoped["granted"] or []
         for token in scoped["requested"]:
-            if token not in grant and token not in allowed:
+            if token not in grant:
                 return _skip("subset", "scope_escalation")
     state = dict(scoped)
     state.update(
@@ -251,28 +269,39 @@ def check_subset(scoped):
 
 
 def check_audience(narrowed):
-    """Check the audience and the requested access lifetime."""
+    """Bind the token to an exact audience and enforce the lifetime ceiling.
+
+    The audience must be an entry of the server's audience table for every
+    grant type, and a requested lifetime above the policy maximum is refused
+    rather than silently shortened.
+    """
     if narrowed.get("state") != "narrowed":
         return narrowed
-    if narrowed["grant_type"] == "refresh_token" and narrowed["audience"] not in narrowed["audiences"]:
+    if narrowed["audience"] not in narrowed["audiences"]:
         return _skip("audience", "unknown_audience")
     if narrowed["ttl"] > narrowed["max_ttl"]:
-        narrowed["ttl"] = narrowed["max_ttl"]
+        return _skip("audience", "ttl_too_long")
     state = dict(narrowed)
     state.update({"state": "audienced", "stage": "audience", "stages": list(STAGES[:5])})
     return state
 
 
 def issue(audienced):
-    """Mint a deterministic access handle for the narrowed scope set."""
+    """Mint a deterministic access handle for the narrowed scope set.
+
+    The effective scopes are sorted again here so the handle and the returned
+    scope list depend only on the set, never on how the request was written:
+    the same set always yields the same access identifier.
+    """
     if audienced.get("state") != "audienced":
         return audienced
+    effective = sorted(audienced["effective"])
     material = "|".join(
         [
             audienced["issuer"],
             audienced["client"]["client_id"],
             audienced["grant_type"],
-            " ".join(audienced["effective"]),
+            " ".join(effective),
             audienced["audience"],
             str(audienced["now"]),
             str(audienced["ttl"]),
@@ -284,7 +313,7 @@ def issue(audienced):
         "stages": list(STAGES),
         "allowed": True,
         "client_id": audienced["client"]["client_id"],
-        "scope": audienced["effective"],
+        "scope": effective,
         "audience": audienced["audience"],
         "ttl": audienced["ttl"],
         "access_id": hashlib.sha256(material.encode("utf-8")).hexdigest()[:16],
